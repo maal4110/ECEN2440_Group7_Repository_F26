@@ -1,57 +1,58 @@
+# Sumobot motor board - save as main.py on the robot RP2040.
 from machine import Pin, PWM
 from ir_rx.nec import NEC_8
 from time import sleep_ms, ticks_ms, ticks_diff
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
+# Configuration
 MOTOR_A_SPEED = 30  # Percent
 MOTOR_B_SPEED = 30  # Percent
-
 PWM_FREQ = 2000
 IR_TIMEOUT_MS = 350
-
 DEBUG = True
 
-# GPIO assignments
 AIN1_PIN = 12
 AIN2_PIN = 13
 BIN1_PIN = 14
 BIN2_PIN = 15
 IR_RX_PIN = 18
+BUZZER_PIN = 21
+BUZZER_ENABLED = True  # Set False to disable buzzer hardware during testing.
+BUZZER_FREQ = 2000
+BUZZER_DUTY = 50  # Percent
 
-# IR commands
 DEVICE_ADDR = 0x01
-
 STOP = 0x00
 FORWARD = 0x01
 BACKWARD = 0x02
 LEFT = 0x03
 RIGHT = 0x04
+BUZZER_FLAG = 0x10
+MOVEMENT_MASK = 0x0F
+VALID_MOVEMENTS = (STOP, FORWARD, BACKWARD, LEFT, RIGHT)
+VALID_PACKETS = VALID_MOVEMENTS + tuple(cmd | BUZZER_FLAG
+                                       for cmd in VALID_MOVEMENTS)
 
-# ==========================================
-# MOTOR INITIALIZATION
-# ==========================================
-
+# Known-working phase/enable configuration from Test4.
 ain1 = Pin(AIN1_PIN, Pin.OUT, value=0)
 ain2 = PWM(Pin(AIN2_PIN))
-
 bin1 = Pin(BIN1_PIN, Pin.OUT, value=0)
 bin2 = PWM(Pin(BIN2_PIN))
-
 ain2.freq(PWM_FREQ)
 bin2.freq(PWM_FREQ)
-
 ain2.duty_u16(0)
 bin2.duty_u16(0)
-
 pwm_a = int(65535 * MOTOR_A_SPEED / 100)
 pwm_b = int(65535 * MOTOR_B_SPEED / 100)
 
-# ==========================================
-# MOVEMENT FUNCTIONS
-# ==========================================
+# Independent PWM channel for the passive buzzer.
+buzzer = None
+if BUZZER_ENABLED:
+    buzzer = PWM(Pin(BUZZER_PIN, Pin.OUT, value=0))
+    buzzer.freq(BUZZER_FREQ)
+    buzzer.duty_u16(0)
+else:
+    buzzer_pin = Pin(BUZZER_PIN, Pin.OUT, value=0)
+
 
 def stop():
     ain2.duty_u16(0)
@@ -61,7 +62,6 @@ def stop():
 def forward():
     ain1.low()
     bin1.low()
-
     ain2.duty_u16(pwm_a)
     bin2.duty_u16(pwm_b)
 
@@ -69,7 +69,6 @@ def forward():
 def backward():
     ain1.high()
     bin1.high()
-
     ain2.duty_u16(pwm_a)
     bin2.duty_u16(pwm_b)
 
@@ -77,7 +76,6 @@ def backward():
 def turn_left():
     ain1.high()
     bin1.low()
-
     ain2.duty_u16(pwm_a)
     bin2.duty_u16(pwm_b)
 
@@ -85,93 +83,81 @@ def turn_left():
 def turn_right():
     ain1.low()
     bin1.high()
-
     ain2.duty_u16(pwm_a)
     bin2.duty_u16(pwm_b)
 
 
 def execute_command(command):
-    # Disable motors before changing direction
     stop()
-
     if command == FORWARD:
         forward()
-
     elif command == BACKWARD:
         backward()
-
     elif command == LEFT:
         turn_left()
-
     elif command == RIGHT:
         turn_right()
 
 
-# ==========================================
-# IR RECEPTION
-# ==========================================
+def set_buzzer(enabled):
+    if buzzer is not None:
+        buzzer.duty_u16(int(65535 * BUZZER_DUTY / 100) if enabled else 0)
 
+
+# IR reception. Store packet and timestamp together.
 received = (STOP, ticks_ms())
 
 
 def ir_callback(data, addr, _):
     global received
-
-    # Accept only valid commands from controller
-    if addr == DEVICE_ADDR and data in (
-        STOP, FORWARD, BACKWARD, LEFT, RIGHT
-    ):
+    if addr == DEVICE_ADDR and data in VALID_PACKETS:
         received = (data, ticks_ms())
 
 
 ir_pin = Pin(IR_RX_PIN, Pin.IN, Pin.PULL_UP)
 ir_receiver = NEC_8(ir_pin, callback=ir_callback)
-
-# ==========================================
-# MAIN LOOP
-# ==========================================
-
-last_command = STOP
+command_names = {STOP: 'STOP', FORWARD: 'FORWARD', BACKWARD: 'BACKWARD',
+                 LEFT: 'LEFT', RIGHT: 'RIGHT'}
 last_packet = received
-
-command_names = {
-    STOP: "STOP",
-    FORWARD: "FORWARD",
-    BACKWARD: "BACKWARD",
-    LEFT: "LEFT",
-    RIGHT: "RIGHT"
-}
-
-print("Sumobot initialized - IR mode")
+last_movement = STOP
+last_buzzer = False
+# Latch expiration until a new packet arrives (also handles tick wrap).
+expired = True
+print('Sumobot initialized - IR mode')
 
 try:
     while True:
-
         packet = received
         command, last_received = packet
-
-        # Debug incoming IR packets
         if packet != last_packet:
-            if DEBUG:
-                print("RX:", command_names[command])
-
             last_packet = packet
+            expired = False
+            if DEBUG:
+                print('RX:', hex(command))
 
-        # Communication-loss failsafe
-        if ticks_diff(ticks_ms(), last_received) >= IR_TIMEOUT_MS:
+        if expired or ticks_diff(ticks_ms(), last_received) >= IR_TIMEOUT_MS:
+            expired = True
             command = STOP
 
-        # Update motors only when movement changes
-        if command != last_command:
-            execute_command(command)
-            last_command = command
+        movement = command & MOVEMENT_MASK
+        buzzer_on = bool(command & BUZZER_FLAG)
 
+        # Repeated packets refresh timeout without interrupting motor PWM.
+        if movement != last_movement:
+            execute_command(movement)
+            last_movement = movement
             if DEBUG:
-                print("Motor state:", command_names[command])
+                print('Motor state:', command_names[movement])
 
+        # Buzzer can operate independently of the motors.
+        if buzzer_on != last_buzzer:
+            set_buzzer(buzzer_on)
+            last_buzzer = buzzer_on
+            if DEBUG:
+                print('Buzzer:', 'ON' if buzzer_on else 'OFF')
         sleep_ms(5)
-
 finally:
     stop()
+    set_buzzer(False)
     ir_receiver.close()
-    print("Sumobot stopped")
+    print('Sumobot stopped')
