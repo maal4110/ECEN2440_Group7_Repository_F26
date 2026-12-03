@@ -18,7 +18,7 @@ IR_RX_PIN = 18
 MODE_SWITCH_PIN = 16
 # False reproduces rxir2: released = IR, held = RF.
 # True makes each press toggle between IR and RF.
-TOGGLE_MODE = False
+TOGGLE_MODE = True
 SWITCH_DEBOUNCE_MS = 30
 RFD3_PIN = 4
 RFD2_PIN = 5
