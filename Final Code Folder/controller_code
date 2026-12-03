@@ -1,3 +1,4 @@
+# Sumobot controller board - save as main.py on the controller RP2040.
 from machine import Pin, I2C
 from ir_tx.nec import NEC
 from time import sleep_ms, ticks_ms, ticks_diff
@@ -6,85 +7,139 @@ from time import sleep_ms, ticks_ms, ticks_diff
 SDA_PIN = 16
 SCL_PIN = 17
 IR_TX_PIN = 20
-
 GAMEPAD_ADDR = 0x50
 DEVICE_ADDR = 0x01
-
 DEADZONE = 150
 TX_PERIOD_MS = 130
+DEBUG = True
 
+# Seesaw pins (NOT RP2040 GPIO numbers)
+JOYSTICK_X = 14
+JOYSTICK_Y = 15
+BUTTON_X = 6
+BUTTON_Y = 2
+BUTTON_A = 5
+BUTTON_B = 1
+BUTTON_SELECT = 0
+BUTTON_START = 16
+BUTTON_MASK = ((1 << BUTTON_X) | (1 << BUTTON_Y) |
+               (1 << BUTTON_A) | (1 << BUTTON_B) |
+               (1 << BUTTON_SELECT) | (1 << BUTTON_START))
+
+# NEC command format: movement in low nibble, buzzer in bit 4.
 STOP = 0x00
 FORWARD = 0x01
 BACKWARD = 0x02
 LEFT = 0x03
 RIGHT = 0x04
+BUZZER_FLAG = 0x10
+
+# Change these assignments if desired.
+DIRECTION_BUTTONS = ((BUTTON_X, FORWARD), (BUTTON_B, BACKWARD),
+                     (BUTTON_Y, LEFT), (BUTTON_A, RIGHT))
+STOP_BUTTON = BUTTON_START
+BUZZER_BUTTON = BUTTON_SELECT
 
 # Hardware initialization
-i2c = I2C(0, sda=Pin(SDA_PIN),
-          scl=Pin(SCL_PIN), freq=100000)
-
+i2c = I2C(0, sda=Pin(SDA_PIN), scl=Pin(SCL_PIN), freq=100000)
 transmitter = NEC(Pin(IR_TX_PIN, Pin.OUT, value=0))
 
 
-def analog_read(channel):
-    i2c.writeto(GAMEPAD_ADDR,
-                bytes([0x09, 0x07 + channel]))
+def seesaw_read(module, register, count):
+    i2c.writeto(GAMEPAD_ADDR, bytes((module, register)))
     sleep_ms(8)
+    return i2c.readfrom(GAMEPAD_ADDR, count)
 
-    data = i2c.readfrom(GAMEPAD_ADDR, 2)
-    return (data[0] << 8) | data[1]
+
+def configure_buttons():
+    # GPIO input mode, enable pull-ups, select pull-up rather than pull-down.
+    mask = BUTTON_MASK.to_bytes(4, 'big')
+    for register in (0x03, 0x0B, 0x05):
+        i2c.writeto(GAMEPAD_ADDR, bytes((0x01, register)) + mask)
+        sleep_ms(2)
+
+
+def read_buttons():
+    # Active-low buttons. Return a mask with 1 for each pressed button.
+    raw = seesaw_read(0x01, 0x04, 4)
+    return (~int.from_bytes(raw, 'big')) & BUTTON_MASK
+
+
+def analog_read(channel):
+    data = seesaw_read(0x09, 0x07 + channel, 2)
+    value = (data[0] << 8) | data[1]
+    if value > 1023:
+        raise OSError('Invalid joystick reading')
+    return value
+
+
+def joystick_command():
+    x = 1023 - analog_read(JOYSTICK_X) - 512
+    y = 1023 - analog_read(JOYSTICK_Y) - 512
+    if abs(x) < DEADZONE and abs(y) < DEADZONE:
+        return STOP
+    if abs(y) >= abs(x):
+        return FORWARD if y > 0 else BACKWARD
+    return RIGHT if x > 0 else LEFT
 
 
 def get_command():
-    x = 1023 - analog_read(14) - 512
-    y = 1023 - analog_read(15) - 512
-
-    if abs(x) < DEADZONE and abs(y) < DEADZONE:
+    buttons = read_buttons()
+    # Stop overrides every other input, including the buzzer.
+    if buttons & (1 << STOP_BUTTON):
         return STOP
 
-    if abs(y) >= abs(x):
-        if y > 0:
-            return FORWARD
-        else:
-            return BACKWARD
+    # Face buttons override the joystick. Conflicting face buttons stop.
+    directions = [cmd for pin, cmd in DIRECTION_BUTTONS
+                  if buttons & (1 << pin)]
+    if len(directions) > 1:
+        movement = STOP
+    elif directions:
+        movement = directions[0]
     else:
-        if x > 0:
-            return RIGHT
-        else:
-            return LEFT
+        movement = joystick_command()
+
+    if buttons & (1 << BUZZER_BUTTON):
+        movement |= BUZZER_FLAG
+    return movement
 
 
-# Main loop
+# Main loop. Send full NEC packets repeatedly while an input is held.
+# On release, send three STOP packets, then remain silent.
 last_tx = None
 last_command = STOP
 stop_packets = 3
+configured = False
+print('Sumobot controller ready')
 
-while True:
+try:
+    while True:
+        try:
+            if not configured:
+                configure_buttons()
+                configured = True
+            command = get_command()
+        except OSError:
+            configured = False
+            command = STOP
 
-    try:
-        command = get_command()
-    except OSError:
-        command = STOP
+        if command == STOP and last_command != STOP:
+            stop_packets = 3
+        last_command = command
+        now = ticks_ms()
 
-    # Detect release of joystick
-    if command == STOP and last_command != STOP:
-        stop_packets = 3
-
-    last_command = command
-    now = ticks_ms()
-
-    # Check whether another packet can be sent
-    if last_tx is None or ticks_diff(now, last_tx) >= TX_PERIOD_MS:
-
-        if command != STOP:
-            transmitter.transmit(DEVICE_ADDR, command)
-            last_tx = now
-            print("TX:", hex(command))
-
-        elif stop_packets > 0:
-            transmitter.transmit(DEVICE_ADDR, STOP)
-            last_tx = now
-            stop_packets -= 1
-            print("TX: STOP")
-
-    sleep_ms(5)
+        if last_tx is None or ticks_diff(now, last_tx) >= TX_PERIOD_MS:
+            if command != STOP or stop_packets > 0:
+                transmitter.transmit(DEVICE_ADDR, command)
+                last_tx = now
+                if command == STOP:
+                    stop_packets -= 1
+                if DEBUG:
+                    print('TX:', hex(command))
+        sleep_ms(5)
+finally:
+    # Allow an in-flight NEC frame to finish before sending STOP.
+    sleep_ms(TX_PERIOD_MS)
+    for _ in range(3):
+        transmitter.transmit(DEVICE_ADDR, STOP)
+        sleep_ms(TX_PERIOD_MS)
