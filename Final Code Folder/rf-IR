@@ -1,0 +1,238 @@
+# Sumobot motor board - save as main.py on the robot RP2040.
+from machine import Pin, PWM
+from ir_rx.nec import NEC_8
+from time import sleep_ms, ticks_ms, ticks_diff
+
+# Configuration
+MOTOR_A_SPEED = 30  # Percent
+MOTOR_B_SPEED = 30  # Percent
+PWM_FREQ = 2000
+IR_TIMEOUT_MS = 350
+DEBUG = True
+
+AIN1_PIN = 12
+AIN2_PIN = 13
+BIN1_PIN = 14
+BIN2_PIN = 15
+IR_RX_PIN = 18
+MODE_SWITCH_PIN = 16
+# False reproduces rxir2: released = IR, held = RF.
+# True makes each press toggle between IR and RF.
+TOGGLE_MODE = False
+SWITCH_DEBOUNCE_MS = 30
+RFD3_PIN = 4
+RFD2_PIN = 5
+RFD1_PIN = 6
+RFD0_PIN = 7
+BUZZER_PIN = 21
+BUZZER_ENABLED = True  # Set False to disable buzzer hardware during testing.
+BUZZER_FREQ = 2000
+BUZZER_DUTY = 50  # Percent
+
+DEVICE_ADDR = 0x01
+STOP = 0x00
+FORWARD = 0x01
+BACKWARD = 0x02
+LEFT = 0x03
+RIGHT = 0x04
+BUZZER_FLAG = 0x10
+MOVEMENT_MASK = 0x0F
+VALID_MOVEMENTS = (STOP, FORWARD, BACKWARD, LEFT, RIGHT)
+VALID_PACKETS = VALID_MOVEMENTS + tuple(cmd | BUZZER_FLAG
+                                       for cmd in VALID_MOVEMENTS)
+
+# Provisional RF direction assignments; adjust after identifying remote buttons.
+RF_COMMANDS = ((RFD3_PIN, FORWARD), (RFD2_PIN, BACKWARD),
+               (RFD1_PIN, LEFT), (RFD0_PIN, RIGHT))
+
+# Preserve the motor configuration from the current IR-only program.
+ain1 = Pin(AIN1_PIN, Pin.OUT, value=0)
+ain2 = PWM(Pin(AIN2_PIN))
+bin1 = Pin(BIN1_PIN, Pin.OUT, value=0)
+bin2 = PWM(Pin(BIN2_PIN))
+ain2.freq(PWM_FREQ)
+bin2.freq(PWM_FREQ)
+ain2.duty_u16(0)
+bin2.duty_u16(0)
+pwm_a = int(65535 * MOTOR_A_SPEED / 100)
+pwm_b = int(65535 * MOTOR_B_SPEED / 100)
+
+# Independent PWM channel for the passive buzzer.
+buzzer = None
+if BUZZER_ENABLED:
+    buzzer = PWM(Pin(BUZZER_PIN, Pin.OUT, value=0))
+    buzzer.freq(BUZZER_FREQ)
+    buzzer.duty_u16(0)
+else:
+    buzzer_pin = Pin(BUZZER_PIN, Pin.OUT, value=0)
+
+
+def stop():
+    ain2.duty_u16(0)
+    bin2.duty_u16(0)
+
+
+def forward():
+    ain1.low()
+    bin1.low()
+    ain2.duty_u16(pwm_a)
+    bin2.duty_u16(pwm_b)
+
+
+def backward():
+    ain1.high()
+    bin1.high()
+    ain2.duty_u16(pwm_a)
+    bin2.duty_u16(pwm_b)
+
+
+def turn_left():
+    ain1.high()
+    bin1.low()
+    ain2.duty_u16(pwm_a)
+    bin2.duty_u16(pwm_b)
+
+
+def turn_right():
+    ain1.low()
+    bin1.high()
+    ain2.duty_u16(pwm_a)
+    bin2.duty_u16(pwm_b)
+
+
+def execute_command(command):
+    stop()
+    if command == FORWARD:
+        forward()
+    elif command == BACKWARD:
+        backward()
+    elif command == LEFT:
+        turn_left()
+    elif command == RIGHT:
+        turn_right()
+
+
+def set_buzzer(enabled):
+    if buzzer is not None:
+        buzzer.duty_u16(int(65535 * BUZZER_DUTY / 100) if enabled else 0)
+
+
+# Mode switch and RF receiver (active-high data outputs as in rxir2).
+switch = Pin(MODE_SWITCH_PIN, Pin.IN, Pin.PULL_UP)
+rf_inputs = [(Pin(pin, Pin.IN, Pin.PULL_DOWN), cmd)
+             for pin, cmd in RF_COMMANDS]
+IR_MODE = 1
+RF_MODE = 0
+stable_switch = switch.value()
+raw_switch = stable_switch
+switch_changed = ticks_ms()
+switch_changing = False
+mode = IR_MODE if TOGGLE_MODE else stable_switch
+rf_armed = False
+
+# IR reception. Ignore IR commands outside IR mode or during switch bounce.
+received = None
+
+
+def ir_callback(data, addr, _):
+    global received
+    if (mode == IR_MODE and not switch_changing and
+            addr == DEVICE_ADDR and data in VALID_PACKETS):
+        received = (data, ticks_ms())
+
+
+ir_pin = Pin(IR_RX_PIN, Pin.IN, Pin.PULL_UP)
+ir_receiver = NEC_8(ir_pin, callback=ir_callback)
+command_names = {STOP: 'STOP', FORWARD: 'FORWARD', BACKWARD: 'BACKWARD',
+                 LEFT: 'LEFT', RIGHT: 'RIGHT'}
+last_packet = None
+last_movement = STOP
+last_buzzer = False
+last_rf_bits = None
+expired = True
+
+
+def show_mode():
+    print('IR Mode Selected' if mode == IR_MODE else 'RF Mode Selected')
+
+
+show_mode()
+
+try:
+    while True:
+        now = ticks_ms()
+        sample = switch.value()
+        if sample != raw_switch:
+            raw_switch = sample
+            switch_changed = now
+            switch_changing = True
+            # Discard stale IR and require neutral RF after a switch event.
+            received = None
+            last_packet = None
+            expired = True
+            rf_armed = False
+
+        if (switch_changing and
+                ticks_diff(now, switch_changed) >= SWITCH_DEBOUNCE_MS):
+            if raw_switch != stable_switch:
+                stable_switch = raw_switch
+                old_mode = mode
+                if TOGGLE_MODE:
+                    if stable_switch == 0:
+                        mode = RF_MODE if mode == IR_MODE else IR_MODE
+                else:
+                    mode = stable_switch
+                if mode != old_mode:
+                    last_rf_bits = None
+                    show_mode()
+            switch_changing = False
+
+        command = STOP
+
+        if not switch_changing:
+            if mode == IR_MODE:
+                packet = received
+                if packet is not None:
+                    if packet != last_packet:
+                        last_packet = packet
+                        expired = False
+                        if DEBUG:
+                            print('IR RX:', hex(packet[0]))
+                    if ticks_diff(ticks_ms(), packet[1]) >= IR_TIMEOUT_MS:
+                        expired = True
+                    if not expired:
+                        command = packet[0]
+            else:
+                # Read levels, rather than just rising edges, for hold-to-drive.
+                bits = tuple(pin.value() for pin, _ in rf_inputs)
+                if bits != last_rf_bits:
+                    if DEBUG:
+                        print('RF D3 D2 D1 D0:', *bits)
+                    last_rf_bits = bits
+                if not any(bits):
+                    rf_armed = True
+                elif rf_armed and sum(bits) == 1:
+                    command = rf_inputs[bits.index(1)][1]
+                # No input, multiple inputs, or unarmed RF = STOP.
+                # RF cannot request the buzzer in this version.
+
+        movement = command & MOVEMENT_MASK
+        buzzer_on = bool(command & BUZZER_FLAG)
+
+        if movement != last_movement:
+            execute_command(movement)
+            last_movement = movement
+            if DEBUG:
+                print('Motor state:', command_names[movement])
+
+        if buzzer_on != last_buzzer:
+            set_buzzer(buzzer_on)
+            last_buzzer = buzzer_on
+            if DEBUG:
+                print('Buzzer:', 'ON' if buzzer_on else 'OFF')
+        sleep_ms(5)
+finally:
+    stop()
+    set_buzzer(False)
+    ir_receiver.close()
+    print('Sumobot stopped')
