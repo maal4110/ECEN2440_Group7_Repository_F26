@@ -1,1 +1,134 @@
-# Here will be controller code :D
+from machine import Pin, I2C
+from ir_tx.nec import NEC
+from time import sleep_ms, ticks_ms, ticks_diff
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
+SDA_PIN = 16
+SCL_PIN = 17
+IR_TX_PIN = 20
+
+GAMEPAD_ADDR = 0x50
+DEVICE_ADDR = 0x01
+
+JOYSTICK_X = 14
+JOYSTICK_Y = 15
+
+DEADZONE = 150
+TX_PERIOD_MS = 120
+
+# IR commands
+STOP = 0x00
+FORWARD = 0x01
+BACKWARD = 0x02
+LEFT = 0x03
+RIGHT = 0x04
+
+# ==========================================
+# HARDWARE INITIALIZATION
+# ==========================================
+
+i2c = I2C(0, sda=Pin(SDA_PIN),
+          scl=Pin(SCL_PIN), freq=100000)
+
+tx_pin = Pin(IR_TX_PIN, Pin.OUT, value=0)
+transmitter = NEC(tx_pin)
+
+# ==========================================
+# JOYSTICK FUNCTIONS
+# ==========================================
+
+def analog_read(channel):
+    i2c.writeto(GAMEPAD_ADDR,
+                bytes([0x09, 0x07 + channel]))
+    sleep_ms(8)
+
+    data = i2c.readfrom(GAMEPAD_ADDR, 2)
+    return (data[0] << 8) | data[1]
+
+
+def read_joystick():
+    # Correct joystick axis orientation
+    x = 1023 - analog_read(JOYSTICK_X)
+    y = 1023 - analog_read(JOYSTICK_Y)
+
+    return x - 512, y - 512
+
+
+def get_command(x, y):
+
+    # Joystick centered
+    if abs(x) < DEADZONE and abs(y) < DEADZONE:
+        return STOP
+
+    # Determine dominant axis
+    if abs(y) >= abs(x):
+        if y > 0:
+            return FORWARD
+        else:
+            return BACKWARD
+    else:
+        if x > 0:
+            return RIGHT
+        else:
+            return LEFT
+
+# ==========================================
+# IR TRANSMISSION
+# ==========================================
+
+def send_command(command):
+    transmitter.transmit(DEVICE_ADDR, command)
+
+# ==========================================
+# MAIN LOOP
+# ==========================================
+
+last_command = None
+stop_count = 0
+
+print("Sumobot controller initialized")
+
+try:
+    while True:
+
+        start_time = ticks_ms()
+
+        try:
+            x, y = read_joystick()
+            command = get_command(x, y)
+
+        except OSError:
+            # Stop if gamepad communication fails
+            command = STOP
+
+        # Detect command changes
+        if command != last_command:
+            print("Command:", hex(command))
+
+            if command == STOP:
+                stop_count = 3
+
+            last_command = command
+
+        # Continuously transmit movement commands
+        if command != STOP:
+            send_command(command)
+
+        # Transmit STOP three times upon release
+        elif stop_count > 0:
+            send_command(STOP)
+            stop_count -= 1
+
+        elapsed = ticks_diff(ticks_ms(), start_time)
+        sleep_ms(max(0, TX_PERIOD_MS - elapsed))
+
+except KeyboardInterrupt:
+
+    for _ in range(3):
+        send_command(STOP)
+        sleep_ms(TX_PERIOD_MS)
+
+    print("Controller stopped")
