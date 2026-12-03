@@ -3,10 +3,7 @@ from ir_rx.nec import NEC_8
 from ir_rx.print_error import print_error
 from time import ticks_ms, ticks_diff, sleep_ms
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
+# Configuration
 AIN1_PIN = 12
 AIN2_PIN = 13
 BIN1_PIN = 14
@@ -16,46 +13,40 @@ IR_RX_PIN = 18
 DEVICE_ADDR = 0x01
 
 PWM_FREQ = 2000
-MOTOR_A_SPEED = 100  # Percent
-MOTOR_B_SPEED = 100  # Percent
 
-IR_TIMEOUT_MS = 400
+MOTOR_A_SPEED = 30
+MOTOR_B_SPEED = 30
 
-# IR commands
+IR_TIMEOUT_MS = 350
+
 STOP = 0x00
 FORWARD = 0x01
 BACKWARD = 0x02
 LEFT = 0x03
 RIGHT = 0x04
 
-# ==========================================
-# HARDWARE INITIALIZATION
-# ==========================================
-
+# Hardware initialization
 ain1 = Pin(AIN1_PIN, Pin.OUT, value=0)
 ain2 = PWM(Pin(AIN2_PIN), freq=PWM_FREQ, duty_u16=0)
 
 bin1 = Pin(BIN1_PIN, Pin.OUT, value=0)
 bin2 = PWM(Pin(BIN2_PIN), freq=PWM_FREQ, duty_u16=0)
 
-ir_pin = Pin(IR_RX_PIN, Pin.IN, Pin.PULL_UP)
-
 pwm_a = int(65535 * MOTOR_A_SPEED / 100)
 pwm_b = int(65535 * MOTOR_B_SPEED / 100)
 
-# ==========================================
-# MOVEMENT FUNCTIONS
-# ==========================================
 
+# Movement functions
 def stop():
     ain2.duty_u16(0)
     bin2.duty_u16(0)
+    ain1.low()
+    bin1.low()
 
 
 def forward():
     ain1.low()
     bin1.low()
-
     ain2.duty_u16(pwm_a)
     bin2.duty_u16(pwm_b)
 
@@ -63,7 +54,6 @@ def forward():
 def backward():
     ain1.high()
     bin1.high()
-
     ain2.duty_u16(pwm_a)
     bin2.duty_u16(pwm_b)
 
@@ -71,7 +61,6 @@ def backward():
 def turn_left():
     ain1.high()
     bin1.low()
-
     ain2.duty_u16(pwm_a)
     bin2.duty_u16(pwm_b)
 
@@ -79,32 +68,24 @@ def turn_left():
 def turn_right():
     ain1.low()
     bin1.high()
-
     ain2.duty_u16(pwm_a)
     bin2.duty_u16(pwm_b)
 
 
 def execute_command(command):
-    # Disable motor drive before changing direction
     stop()
 
     if command == FORWARD:
         forward()
-
     elif command == BACKWARD:
         backward()
-
     elif command == LEFT:
         turn_left()
-
     elif command == RIGHT:
         turn_right()
 
-# ==========================================
-# IR RECEIVER
-# ==========================================
 
-# Store command and reception time together
+# IR reception
 received = (STOP, ticks_ms())
 
 
@@ -117,37 +98,37 @@ def ir_callback(data, addr, _):
         received = (data, ticks_ms())
 
 
+ir_pin = Pin(IR_RX_PIN, Pin.IN, Pin.PULL_UP)
 ir_receiver = NEC_8(ir_pin, callback=ir_callback)
 ir_receiver.error_function(print_error)
 
-# ==========================================
-# MAIN LOOP
-# ==========================================
-
+# Main loop
 last_command = STOP
+last_packet = received
 
-print("Sumobot initialized - IR control")
+print("Sumobot ready")
 
 try:
     while True:
 
-        command, last_received = received
+        packet = received
+        command, last_received = packet
+
+        # Print every valid received packet
+        if packet != last_packet:
+            print("RX:", hex(command))
+            last_packet = packet
 
         # Stop if communication is lost
         if ticks_diff(ticks_ms(), last_received) >= IR_TIMEOUT_MS:
             command = STOP
 
-        # Update motors only when command changes
+        # Change motor state only when necessary
         if command != last_command:
             execute_command(command)
             last_command = command
 
-            print("Command:", hex(command))
-
         sleep_ms(5)
-
-except KeyboardInterrupt:
-    print("Sumobot stopped")
 
 finally:
     stop()
