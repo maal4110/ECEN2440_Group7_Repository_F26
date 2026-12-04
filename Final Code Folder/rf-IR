@@ -28,8 +28,9 @@ RFD1_PIN = 6
 RFD0_PIN = 7
 BUZZER_PIN = 21
 BUZZER_ENABLED = True  # Set False to disable buzzer hardware during testing.
-BUZZER_FREQ = 2000
+BUZZER_FREQ = 4000
 BUZZER_DUTY = 50  # Percent
+ARTICULATION_GAP = 20  # ms
 
 DEVICE_ADDR = 0x01
 STOP = 0x00
@@ -38,10 +39,12 @@ BACKWARD = 0x02
 LEFT = 0x03
 RIGHT = 0x04
 BUZZER_FLAG = 0x10
+MELODY_FLAG = 0x20
 MOVEMENT_MASK = 0x0F
 VALID_MOVEMENTS = (STOP, FORWARD, BACKWARD, LEFT, RIGHT)
-VALID_PACKETS = VALID_MOVEMENTS + tuple(cmd | BUZZER_FLAG
-                                       for cmd in VALID_MOVEMENTS)
+VALID_PACKETS = (VALID_MOVEMENTS + tuple(cmd | BUZZER_FLAG
+                                        for cmd in VALID_MOVEMENTS)
+                 + (STOP | MELODY_FLAG,))
 
 # RF direction assignments corrected after hardware testing.
 RF_COMMANDS = ((RFD3_PIN, FORWARD), (RFD2_PIN, BACKWARD),
@@ -114,9 +117,105 @@ def execute_command(command):
         turn_right()
 
 
+# User-supplied Rocky melody: (frequency in Hz, duration in ms).
+rockyMelody = [
+    # Pickup
+    (330, 125), (392, 375),
+    # Measure 1
+    (440, 1500), (440, 125), (494, 375),
+    # Measure 2
+    (330, 1500), (330, 125), (392, 375),
+    # Measure 3
+    (440, 1500), (440, 125), (494, 375),
+    # Measure 4
+    (330, 2000),
+    # Measure 5
+    (262, 250), (294, 125), (262, 125), (294, 375),
+    (262, 125), (294, 125), (330, 875),
+    # Measure 11
+    (247, 250), (294, 125), (294, 125), (262, 250),
+    (262, 125), (247, 250), (294, 125), (294, 500), (392, 250),
+    # Measure 12
+    (349, 500), (349, 500), (349, 250), (349, 250),
+    (349, 250), (349, 250),
+    # Measure 13
+    (349, 125), (349, 250), (349, 125), (349, 250),
+    (349, 125), (349, 250), (349, 125), (349, 250),
+    (349, 125), (440, 375),
+    # Measure 14
+    (494, 1500), (440, 125), (494, 375),
+    # Measure 15
+    (330, 1500), (330, 125), (392, 375),
+    # Measure 16
+    (440, 1500), (440, 125), (494, 375),
+    # Measure 17
+    (330, 2000),
+    # Measure 18
+    (262, 250), (294, 125), (262, 125), (294, 375),
+    (262, 125), (294, 125), (330, 875),
+    # Measure 19
+    (330, 250), (523, 125), (523, 125), (494, 250),
+    (494, 125), (440, 125), (440, 125), (440, 125),
+    (330, 500), (698, 250),
+]
+
+note_index = 0
+note_start = 0
+music_playing = False
+start_held = False
+buzzer_output = False
+
+
 def set_buzzer(enabled):
+    # Normal Select-button tone. Restore its frequency after the melody.
     if buzzer is not None:
-        buzzer.duty_u16(int(65535 * BUZZER_DUTY / 100) if enabled else 0)
+        buzzer.duty_u16(0)
+        if enabled:
+            buzzer.freq(BUZZER_FREQ)
+            buzzer.duty_u16(int(65535 * BUZZER_DUTY / 100))
+
+
+def play_note():
+    global note_start
+    frequency, duration = rockyMelody[note_index]
+    buzzer.duty_u16(0)
+    if frequency > 0:
+        buzzer.freq(frequency)
+        buzzer.duty_u16(32768)
+    note_start = ticks_ms()
+
+
+def start_music():
+    global note_index, music_playing, buzzer_output
+    if buzzer is None:
+        return
+    note_index = 0
+    music_playing = True
+    buzzer_output = False
+    play_note()
+
+
+def stop_music():
+    global music_playing, buzzer_output
+    music_playing = False
+    set_buzzer(False)
+    buzzer_output = False
+
+
+def update_music():
+    global note_index, music_playing
+    if not music_playing:
+        return
+    frequency, duration = rockyMelody[note_index]
+    elapsed = ticks_diff(ticks_ms(), note_start)
+    if elapsed >= max(0, duration - ARTICULATION_GAP):
+        buzzer.duty_u16(0)
+    if elapsed >= duration:
+        note_index += 1
+        if note_index >= len(rockyMelody):
+            stop_music()
+        else:
+            play_note()
 
 
 # Mode switch and RF receiver (active-high data outputs as in rxir2).
@@ -151,7 +250,6 @@ command_names = {STOP: 'STOP', FORWARD: 'FORWARD', BACKWARD: 'BACKWARD',
                  LEFT: 'LEFT', RIGHT: 'RIGHT'}
 last_packet = None
 last_movement = STOP
-last_buzzer = False
 last_rf_bits = None
 expired = True
 
@@ -177,6 +275,8 @@ try:
             rf_armed = False
             rf_last_command = STOP
             rf_last_seen = None
+            start_held = False
+            stop_music()
 
         if (switch_changing and
                 ticks_diff(now, switch_changed) >= SWITCH_DEBOUNCE_MS):
@@ -204,6 +304,16 @@ try:
                         expired = False
                         if DEBUG:
                             print('IR RX:', hex(packet[0]))
+                        # Trigger only on a newly received Start press.
+                        # A timeout is not a release: wait for a real packet
+                        # without the flag before allowing another trigger.
+                        if ticks_diff(ticks_ms(), packet[1]) < IR_TIMEOUT_MS:
+                            pressed = bool(packet[0] & MELODY_FLAG)
+                            if pressed and not start_held:
+                                start_music()
+                                if DEBUG:
+                                    print('Rocky melody started')
+                            start_held = pressed
                     if ticks_diff(ticks_ms(), packet[1]) >= IR_TIMEOUT_MS:
                         expired = True
                     if not expired:
@@ -245,14 +355,17 @@ try:
             if DEBUG:
                 print('Motor state:', command_names[movement])
 
-        if buzzer_on != last_buzzer:
+        # Melody owns the buzzer until it finishes. The normal Select tone
+        # can resume afterward if the button is still held.
+        update_music()
+        if not music_playing and buzzer_on != buzzer_output:
             set_buzzer(buzzer_on)
-            last_buzzer = buzzer_on
+            buzzer_output = buzzer_on
             if DEBUG:
                 print('Buzzer:', 'ON' if buzzer_on else 'OFF')
         sleep_ms(5)
 finally:
     stop()
-    set_buzzer(False)
+    stop_music()
     ir_receiver.close()
     print('Sumobot stopped')
