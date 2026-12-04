@@ -26,13 +26,14 @@ BUTTON_MASK = ((1 << BUTTON_X) | (1 << BUTTON_Y) |
                (1 << BUTTON_A) | (1 << BUTTON_B) |
                (1 << BUTTON_SELECT) | (1 << BUTTON_START))
 
-# NEC command format: movement in low nibble, buzzer in bit 4.
+# NEC command format: movement in low nibble, buzzer in bit 4, melody in bit 5.
 STOP = 0x00
 FORWARD = 0x01
 BACKWARD = 0x02
 LEFT = 0x03
 RIGHT = 0x04
 BUZZER_FLAG = 0x10
+MELODY_FLAG = 0x20
 
 # Change these assignments if desired.
 DIRECTION_BUTTONS = ((BUTTON_X, FORWARD), (BUTTON_B, BACKWARD),
@@ -85,9 +86,9 @@ def joystick_command():
 
 def get_command():
     buttons = read_buttons()
-    # Stop overrides every other input, including the buzzer.
+    # Start retains the stop override and requests the melody.
     if buttons & (1 << STOP_BUTTON):
-        return STOP
+        return STOP | MELODY_FLAG
 
     # Face buttons override the joystick. Conflicting face buttons stop.
     directions = [cmd for pin, cmd in DIRECTION_BUTTONS
