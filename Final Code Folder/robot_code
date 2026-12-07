@@ -1,4 +1,7 @@
 # Sumobot motor board - save as main.py on the robot RP2040.
+# Adds two preprogrammed moves on the IR controller:
+#   Pulse Ram    - back up, pause, full power forward, x3 (runs once per press)
+#   Shimmy Push  - alternate left/right power near max (runs while held)
 from machine import Pin, PWM
 from ir_rx.nec import NEC_8
 from time import sleep_ms, ticks_ms, ticks_diff
@@ -8,17 +11,48 @@ MOTOR_A_SPEED = 30  # Percent
 MOTOR_B_SPEED = 30  # Percent
 PWM_FREQ = 2000
 IR_TIMEOUT_MS = 350
+RF_TIMEOUT_MS = 200  # Bridge gaps between RF transmissions.
 DEBUG = True
+DEBUG_RF_BITS = False  # Enable for raw RF pulse diagnostics.
 
 AIN1_PIN = 12
 AIN2_PIN = 13
 BIN1_PIN = 14
 BIN2_PIN = 15
 IR_RX_PIN = 18
+MODE_SWITCH_PIN = 16
+# False reproduces rxir2: released = IR, held = RF.
+# True makes each press toggle between IR and RF.
+TOGGLE_MODE = True
+SWITCH_DEBOUNCE_MS = 30
+RFD3_PIN = 4
+RFD2_PIN = 5
+RFD1_PIN = 6
+RFD0_PIN = 7
 BUZZER_PIN = 21
 BUZZER_ENABLED = True  # Set False to disable buzzer hardware during testing.
-BUZZER_FREQ = 2000
+BUZZER_FREQ = 4000
 BUZZER_DUTY = 50  # Percent
+ARTICULATION_GAP = 20  # ms
+
+# ---- Preprogrammed move settings (tune these against the weighted box) ----
+# turn_left() reverses motor A, so motor A is the left wheel. Flip this if
+# shimmy favours the wrong side.
+MOTOR_A_IS_LEFT = True
+# Set True if reverse runs FASTER at low duty than high duty (DRV8833-style
+# slow-decay wiring). Only affects reverse steps inside the moves.
+REVERSE_DUTY_INVERTED = False
+
+PULSE_REVERSE_PCT = 50
+PULSE_REVERSE_MS = 150
+PULSE_PAUSE_MS = 50
+PULSE_FORWARD_PCT = 100
+PULSE_FORWARD_MS = 250
+PULSE_REPEATS = 3
+
+SHIMMY_HIGH_PCT = 100
+SHIMMY_LOW_PCT = 60
+SHIMMY_PHASE_MS = 150
 
 DEVICE_ADDR = 0x01
 STOP = 0x00
@@ -26,13 +60,23 @@ FORWARD = 0x01
 BACKWARD = 0x02
 LEFT = 0x03
 RIGHT = 0x04
+FULL_FORWARD = 0x05  # Forward at 100% (controller Y button)
 BUZZER_FLAG = 0x10
+MELODY_FLAG = 0x20
+PULSE_FLAG = 0x40   # Controller sends STOP | PULSE_FLAG  (0x40)
+SHIMMY_FLAG = 0x80  # Controller sends STOP | SHIMMY_FLAG (0x80)
 MOVEMENT_MASK = 0x0F
-VALID_MOVEMENTS = (STOP, FORWARD, BACKWARD, LEFT, RIGHT)
-VALID_PACKETS = VALID_MOVEMENTS + tuple(cmd | BUZZER_FLAG
-                                       for cmd in VALID_MOVEMENTS)
+VALID_MOVEMENTS = (STOP, FORWARD, BACKWARD, LEFT, RIGHT, FULL_FORWARD)
+VALID_PACKETS = (VALID_MOVEMENTS + tuple(cmd | BUZZER_FLAG
+                                        for cmd in VALID_MOVEMENTS)
+                 + (STOP | MELODY_FLAG, STOP | PULSE_FLAG,
+                    STOP | SHIMMY_FLAG))
 
-# Known-working phase/enable configuration from Test4.
+# RF direction assignments corrected after hardware testing.
+RF_COMMANDS = ((RFD3_PIN, FORWARD), (RFD2_PIN, BACKWARD),
+               (RFD1_PIN, RIGHT), (RFD0_PIN, LEFT))
+
+# Preserve the motor configuration from the current IR-only program.
 ain1 = Pin(AIN1_PIN, Pin.OUT, value=0)
 ain2 = PWM(Pin(AIN2_PIN))
 bin1 = Pin(BIN1_PIN, Pin.OUT, value=0)
@@ -55,8 +99,12 @@ else:
 
 
 def stop():
+    # Zero the PWM AND the direction pins. Leaving a direction pin high with
+    # PWM at 0 drives the motor on DRV8833-style drivers instead of stopping.
     ain2.duty_u16(0)
     bin2.duty_u16(0)
+    ain1.low()
+    bin1.low()
 
 
 def forward():
@@ -97,67 +145,388 @@ def execute_command(command):
         turn_left()
     elif command == RIGHT:
         turn_right()
+    elif command == FULL_FORWARD:
+        drive(100, 100)
+
+
+# ---- Per-motor drive used by the preprogrammed moves ----
+def set_motor(dir_pin, pwm, pct):
+    # pct: -100..100, sign = direction.
+    if pct == 0:
+        pwm.duty_u16(0)
+        dir_pin.low()
+        return
+    duty = int(65535 * min(abs(pct), 100) / 100)
+    if pct > 0:
+        dir_pin.low()
+        pwm.duty_u16(duty)
+    else:
+        dir_pin.high()
+        pwm.duty_u16(65535 - duty if REVERSE_DUTY_INVERTED else duty)
+
+
+def drive(left_pct, right_pct):
+    if MOTOR_A_IS_LEFT:
+        set_motor(ain1, ain2, left_pct)
+        set_motor(bin1, bin2, right_pct)
+    else:
+        set_motor(ain1, ain2, right_pct)
+        set_motor(bin1, bin2, left_pct)
+
+
+# Moves are step tables: (left %, right %, duration ms), played like the melody.
+PULSE_RAM = [(-PULSE_REVERSE_PCT, -PULSE_REVERSE_PCT, PULSE_REVERSE_MS),
+             (0, 0, PULSE_PAUSE_MS),
+             (PULSE_FORWARD_PCT, PULSE_FORWARD_PCT, PULSE_FORWARD_MS)
+             ] * PULSE_REPEATS
+
+SHIMMY = [(SHIMMY_LOW_PCT, SHIMMY_HIGH_PCT, SHIMMY_PHASE_MS),   # right full
+          (SHIMMY_HIGH_PCT, SHIMMY_LOW_PCT, SHIMMY_PHASE_MS)]   # left full
+
+move_steps = None   # Table currently running, or None.
+move_name = ''
+move_loop = False   # True = repeat until released (shimmy).
+move_index = 0
+move_start = 0
+
+
+def apply_step():
+    global move_start
+    steps = move_steps
+    if steps is None:  # Never true at runtime; tells VS Code it's a list.
+        return
+    left, right, _ = steps[move_index]
+    drive(left, right)
+    move_start = ticks_ms()
+
+
+def start_move(steps, name, loop):
+    global move_steps, move_name, move_loop, move_index
+    move_steps = steps
+    move_name = name
+    move_loop = loop
+    move_index = 0
+    apply_step()
+    if DEBUG:
+        print('Move started:', name)
+
+
+def end_move(reason):
+    # Stop the move and hand the motors back to the joystick logic.
+    global move_steps, last_movement
+    if move_steps is None:
+        return
+    move_steps = None
+    stop()
+    last_movement = None  # Forces execute_command to reapply the joystick.
+    if DEBUG:
+        print('Move', move_name, reason)
+
+
+def update_move():
+    global move_index
+    if move_steps is None:
+        return
+    if ticks_diff(ticks_ms(), move_start) >= move_steps[move_index][2]:
+        move_index += 1
+        if move_index >= len(move_steps):
+            if move_loop:
+                move_index = 0
+            else:
+                end_move('finished')
+                return
+        apply_step()
+
+
+# User-supplied Rocky melody: (frequency in Hz, duration in ms).
+rockyMelody = [
+    # Pickup
+    (330, 125), (392, 375),
+    # Measure 1
+    (440, 1500), (440, 125), (494, 375),
+    # Measure 2
+    (330, 1500), (330, 125), (392, 375),
+    # Measure 3
+    (440, 1500), (440, 125), (494, 375),
+    # Measure 4
+    (330, 2000),
+    # Measure 5
+    (262, 250), (294, 125), (262, 125), (294, 375),
+    (262, 125), (294, 125), (330, 875),
+    # Measure 11
+    (247, 250), (294, 125), (294, 125), (262, 250),
+    (262, 125), (247, 250), (294, 125), (294, 500), (392, 250),
+    # Measure 12
+    (349, 500), (349, 500), (349, 250), (349, 250),
+    (349, 250), (349, 250),
+    # Measure 13
+    (349, 125), (349, 250), (349, 125), (349, 250),
+    (349, 125), (349, 250), (349, 125), (349, 250),
+    (349, 125), (440, 375),
+    # Measure 14
+    (494, 1500), (440, 125), (494, 375),
+    # Measure 15
+    (330, 1500), (330, 125), (392, 375),
+    # Measure 16
+    (440, 1500), (440, 125), (494, 375),
+    # Measure 17
+    (330, 2000),
+    # Measure 18
+    (262, 250), (294, 125), (262, 125), (294, 375),
+    (262, 125), (294, 125), (330, 875),
+    # Measure 19
+    (330, 250), (523, 125), (523, 125), (494, 250),
+    (494, 125), (440, 125), (440, 125), (440, 125),
+    (330, 500), (698, 250),
+]
+
+note_index = 0
+note_start = 0
+music_playing = False
+start_held = False
+pulse_held = False
+shimmy_held = False
+buzzer_output = False
 
 
 def set_buzzer(enabled):
+    # Normal Select-button tone. Restore its frequency after the melody.
     if buzzer is not None:
-        buzzer.duty_u16(int(65535 * BUZZER_DUTY / 100) if enabled else 0)
+        buzzer.duty_u16(0)
+        if enabled:
+            buzzer.freq(BUZZER_FREQ)
+            buzzer.duty_u16(int(65535 * BUZZER_DUTY / 100))
 
 
-# IR reception. Store packet and timestamp together.
-received = (STOP, ticks_ms())
+def play_note():
+    global note_start
+    b = buzzer
+    if b is None:  # Only called when the buzzer exists; tells VS Code too.
+        return
+    frequency, duration = rockyMelody[note_index]
+    b.duty_u16(0)
+    if frequency > 0:
+        b.freq(frequency)
+        b.duty_u16(32768)
+    note_start = ticks_ms()
+
+
+def start_music():
+    global note_index, music_playing, buzzer_output
+    if buzzer is None:
+        return
+    note_index = 0
+    music_playing = True
+    buzzer_output = False
+    play_note()
+
+
+def stop_music():
+    global music_playing, buzzer_output
+    music_playing = False
+    set_buzzer(False)
+    buzzer_output = False
+
+
+def update_music():
+    global note_index, music_playing
+    if not music_playing:
+        return
+    frequency, duration = rockyMelody[note_index]
+    elapsed = ticks_diff(ticks_ms(), note_start)
+    if elapsed >= max(0, duration - ARTICULATION_GAP) and buzzer is not None:
+        buzzer.duty_u16(0)
+    if elapsed >= duration:
+        note_index += 1
+        if note_index >= len(rockyMelody):
+            stop_music()
+        else:
+            play_note()
+
+
+# Mode switch and RF receiver (active-high data outputs as in rxir2).
+switch = Pin(MODE_SWITCH_PIN, Pin.IN, Pin.PULL_UP)
+rf_inputs = [(Pin(pin, Pin.IN, Pin.PULL_DOWN), cmd)
+             for pin, cmd in RF_COMMANDS]
+IR_MODE = 1
+RF_MODE = 0
+stable_switch = switch.value()
+raw_switch = stable_switch
+switch_changed = ticks_ms()
+switch_changing = False
+mode = IR_MODE if TOGGLE_MODE else stable_switch
+rf_armed = False
+rf_last_command = STOP
+rf_last_seen = None
+
+# IR reception. Ignore IR commands outside IR mode or during switch bounce.
+received = None
 
 
 def ir_callback(data, addr, _):
     global received
-    if addr == DEVICE_ADDR and data in VALID_PACKETS:
+    if (mode == IR_MODE and not switch_changing and
+            addr == DEVICE_ADDR and data in VALID_PACKETS):
         received = (data, ticks_ms())
 
 
 ir_pin = Pin(IR_RX_PIN, Pin.IN, Pin.PULL_UP)
 ir_receiver = NEC_8(ir_pin, callback=ir_callback)
 command_names = {STOP: 'STOP', FORWARD: 'FORWARD', BACKWARD: 'BACKWARD',
-                 LEFT: 'LEFT', RIGHT: 'RIGHT'}
-last_packet = received
+                 LEFT: 'LEFT', RIGHT: 'RIGHT',
+                 FULL_FORWARD: 'FULL FORWARD'}
+last_packet = None
 last_movement = STOP
-last_buzzer = False
-# Latch expiration until a new packet arrives (also handles tick wrap).
+last_rf_bits = None
 expired = True
-print('Sumobot initialized - IR mode')
+
+
+def show_mode():
+    print('IR Mode Selected' if mode == IR_MODE else 'RF Mode Selected')
+
+
+show_mode()
 
 try:
     while True:
-        packet = received
-        command, last_received = packet
-        if packet != last_packet:
-            last_packet = packet
-            expired = False
-            if DEBUG:
-                print('RX:', hex(command))
-
-        if expired or ticks_diff(ticks_ms(), last_received) >= IR_TIMEOUT_MS:
+        now = ticks_ms()
+        sample = switch.value()
+        if sample != raw_switch:
+            raw_switch = sample
+            switch_changed = now
+            switch_changing = True
+            # Discard stale IR and require neutral RF after a switch event.
+            received = None
+            last_packet = None
             expired = True
-            command = STOP
+            rf_armed = False
+            rf_last_command = STOP
+            rf_last_seen = None
+            start_held = False
+            pulse_held = False
+            shimmy_held = False
+            stop_music()
+            end_move('cancelled (mode switch)')
+
+        if (switch_changing and
+                ticks_diff(now, switch_changed) >= SWITCH_DEBOUNCE_MS):
+            if raw_switch != stable_switch:
+                stable_switch = raw_switch
+                old_mode = mode
+                if TOGGLE_MODE:
+                    if stable_switch == 0:
+                        mode = RF_MODE if mode == IR_MODE else IR_MODE
+                else:
+                    mode = stable_switch
+                if mode != old_mode:
+                    last_rf_bits = None
+                    show_mode()
+            switch_changing = False
+
+        command = STOP
+
+        if not switch_changing:
+            if mode == IR_MODE:
+                packet = received
+                if packet is not None:
+                    if packet != last_packet:
+                        last_packet = packet
+                        expired = False
+                        if DEBUG:
+                            print('IR RX:', hex(packet[0]))
+                        if ticks_diff(ticks_ms(), packet[1]) < IR_TIMEOUT_MS:
+                            data = packet[0]
+
+                            # Trigger only on a newly received Start press.
+                            # A timeout is not a release: wait for a real
+                            # packet without the flag before re-triggering.
+                            pressed = bool(data & MELODY_FLAG)
+                            if pressed and not start_held:
+                                start_music()
+                                if DEBUG:
+                                    print('Rocky melody started')
+                            start_held = pressed
+
+                            # Joystick input cancels any running move.
+                            if (data & MOVEMENT_MASK) != STOP:
+                                end_move('cancelled (joystick)')
+
+                            # Pulse Ram: one full run per press.
+                            pressed = bool(data & PULSE_FLAG)
+                            if pressed and not pulse_held:
+                                start_move(PULSE_RAM, 'PULSE RAM', False)
+                            pulse_held = pressed
+
+                            # Shimmy: runs while held, ends on release.
+                            pressed = bool(data & SHIMMY_FLAG)
+                            if pressed and not shimmy_held:
+                                start_move(SHIMMY, 'SHIMMY', True)
+                            elif (not pressed and shimmy_held and
+                                    move_steps is SHIMMY):
+                                end_move('released')
+                            shimmy_held = pressed
+
+                    if ticks_diff(ticks_ms(), packet[1]) >= IR_TIMEOUT_MS:
+                        if not expired:
+                            # Signal lost: never leave a held move running.
+                            # Pulse Ram is time-limited and finishes itself.
+                            if move_steps is SHIMMY:
+                                end_move('stopped (IR timeout)')
+                            shimmy_held = False
+                        expired = True
+                    if not expired:
+                        command = packet[0]
+            else:
+                # Refresh the command on every valid RF sample. Brief gaps
+                # between transmissions do not interrupt motor PWM.
+                bits = tuple(pin.value() for pin, _ in rf_inputs)
+                if bits != last_rf_bits:
+                    if DEBUG and DEBUG_RF_BITS:
+                        print('RF D3 D2 D1 D0:', *bits)
+                    last_rf_bits = bits
+                count = sum(bits)
+                if count == 0:
+                    rf_armed = True
+                elif count > 1:
+                    # Ambiguous inputs stop immediately; require neutral again.
+                    rf_last_command = STOP
+                    rf_last_seen = None
+                    rf_armed = False
+                elif rf_armed:
+                    rf_last_command = rf_inputs[bits.index(1)][1]
+                    rf_last_seen = now
+
+                if (rf_armed and rf_last_seen is not None and
+                        ticks_diff(now, rf_last_seen) < RF_TIMEOUT_MS):
+                    command = rf_last_command
+                else:
+                    rf_last_command = STOP
+                    rf_last_seen = None
+                # RF cannot request the buzzer or moves in this version.
 
         movement = command & MOVEMENT_MASK
         buzzer_on = bool(command & BUZZER_FLAG)
 
-        # Repeated packets refresh timeout without interrupting motor PWM.
-        if movement != last_movement:
+        # A running move owns the motors; the joystick takes over when it ends.
+        update_move()
+        if move_steps is None and movement != last_movement:
             execute_command(movement)
             last_movement = movement
             if DEBUG:
                 print('Motor state:', command_names[movement])
 
-        # Buzzer can operate independently of the motors.
-        if buzzer_on != last_buzzer:
+        # Melody owns the buzzer until it finishes. The normal Select tone
+        # can resume afterward if the button is still held.
+        update_music()
+        if not music_playing and buzzer_on != buzzer_output:
             set_buzzer(buzzer_on)
-            last_buzzer = buzzer_on
+            buzzer_output = buzzer_on
             if DEBUG:
                 print('Buzzer:', 'ON' if buzzer_on else 'OFF')
         sleep_ms(5)
 finally:
+    move_steps = None
     stop()
-    set_buzzer(False)
+    stop_music()
     ir_receiver.close()
     print('Sumobot stopped')
