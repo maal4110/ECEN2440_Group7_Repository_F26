@@ -26,18 +26,25 @@ BUTTON_MASK = ((1 << BUTTON_X) | (1 << BUTTON_Y) |
                (1 << BUTTON_A) | (1 << BUTTON_B) |
                (1 << BUTTON_SELECT) | (1 << BUTTON_START))
 
-# NEC command format: movement in low nibble, buzzer in bit 4, melody in bit 5.
+# NEC command format: movement in low nibble, buzzer in bit 4, melody in bit 5,
+# Pulse Ram in bit 6, Shimmy in bit 7 (moves are sent with movement = STOP).
 STOP = 0x00
 FORWARD = 0x01
 BACKWARD = 0x02
 LEFT = 0x03
 RIGHT = 0x04
+FULL_FORWARD = 0x05  # Forward at 100% on the robot
 BUZZER_FLAG = 0x10
 MELODY_FLAG = 0x20
+PULSE_FLAG = 0x40
+SHIMMY_FLAG = 0x80
 
 # Change these assignments if desired.
-DIRECTION_BUTTONS = ((BUTTON_X, FORWARD), (BUTTON_B, BACKWARD),
-                     (BUTTON_Y, LEFT), (BUTTON_A, RIGHT))
+# X and A trigger the preprogrammed moves and Y drives forward at full power;
+# the joystick still covers forward, left and right at normal speed.
+DIRECTION_BUTTONS = ((BUTTON_B, BACKWARD), (BUTTON_Y, FULL_FORWARD))
+PULSE_BUTTON = BUTTON_X   # Pulse Ram: one run per press
+SHIMMY_BUTTON = BUTTON_A  # Shimmy Push: runs while held
 STOP_BUTTON = BUTTON_START
 BUZZER_BUTTON = BUTTON_SELECT
 
@@ -89,6 +96,19 @@ def get_command():
     # Start retains the stop override and requests the melody.
     if buttons & (1 << STOP_BUTTON):
         return STOP | MELODY_FLAG
+
+    # Move buttons come next. Held, they resend the move packet; on release
+    # the next packet has no flag, which ends Shimmy and re-arms Pulse Ram.
+    # The buzzer flag is not combined with a move, because the robot only
+    # accepts STOP | PULSE_FLAG and STOP | SHIMMY_FLAG.
+    pulse = bool(buttons & (1 << PULSE_BUTTON))
+    shimmy = bool(buttons & (1 << SHIMMY_BUTTON))
+    if pulse and shimmy:
+        return STOP  # Conflicting move buttons stop, like conflicting directions.
+    if pulse:
+        return STOP | PULSE_FLAG
+    if shimmy:
+        return STOP | SHIMMY_FLAG
 
     # Face buttons override the joystick. Conflicting face buttons stop.
     directions = [cmd for pin, cmd in DIRECTION_BUTTONS
