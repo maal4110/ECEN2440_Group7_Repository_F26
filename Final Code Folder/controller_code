@@ -1,136 +1,142 @@
-# Sumobot controller board - save as main.py on the controller RP2040.
+
 from machine import Pin, I2C
 from ir_tx.nec import NEC
 from time import sleep_ms, ticks_ms, ticks_diff
 
-# Configuration
-SDA_PIN = 16
-SCL_PIN = 17
-IR_TX_PIN = 20
-GAMEPAD_ADDR = 0x50
-DEVICE_ADDR = 0x01
-DEADZONE = 150
-TX_PERIOD_MS = 130
-DEBUG = True
+sda_pin = 16
+scl_pin = 17
+ir_tx_pin = 20
+gamepad_addr = 0x50
+device_addr = 0x01
+deadzone = 150
+tx_period_ms = 130
+debug = True
 
-# Seesaw pins (NOT RP2040 GPIO numbers)
-JOYSTICK_X = 14
-JOYSTICK_Y = 15
-BUTTON_X = 6
-BUTTON_Y = 2
-BUTTON_A = 5
-BUTTON_B = 1
-BUTTON_SELECT = 0
-BUTTON_START = 16
-BUTTON_MASK = ((1 << BUTTON_X) | (1 << BUTTON_Y) |
-               (1 << BUTTON_A) | (1 << BUTTON_B) |
-               (1 << BUTTON_SELECT) | (1 << BUTTON_START))
+joystick_x = 14
+joystick_y = 15
+button_x = 6
+button_y = 2
+button_a = 5
+button_b = 1
+button_select = 0
+button_start = 16
 
-# NEC command format: movement in low nibble, buzzer in bit 4, melody in bit 5,
-# Pulse Ram in bit 6, Shimmy in bit 7 (moves are sent with movement = STOP).
-STOP = 0x00
-FORWARD = 0x01
-BACKWARD = 0x02
-LEFT = 0x03
-RIGHT = 0x04
-FULL_FORWARD = 0x05  # Forward at 100% on the robot
-BUZZER_FLAG = 0x10
-MELODY_FLAG = 0x20
-PULSE_FLAG = 0x40
-SHIMMY_FLAG = 0x80
+button_mask = (
+    (1 << button_x) | (1 << button_y) |
+    (1 << button_a) | (1 << button_b) |
+    (1 << button_select) | (1 << button_start)
+)
 
-# Change these assignments if desired.
-# X and A trigger the preprogrammed moves and Y drives forward at full power;
-# the joystick still covers forward, left and right at normal speed.
-DIRECTION_BUTTONS = ((BUTTON_B, BACKWARD), (BUTTON_Y, FULL_FORWARD))
-PULSE_BUTTON = BUTTON_X   # Pulse Ram: one run per press
-SHIMMY_BUTTON = BUTTON_A  # Shimmy Push: runs while held
-STOP_BUTTON = BUTTON_START
-BUZZER_BUTTON = BUTTON_SELECT
+cmd_stop = 0x00
+cmd_forward = 0x01
+cmd_backward = 0x02
+cmd_left = 0x03
+cmd_right = 0x04
+cmd_full_forward = 0x05
+buzzer_flag = 0x10
+melody_flag = 0x20
+pulse_flag = 0x40
+shimmy_flag = 0x80
 
-# Hardware initialization
-i2c = I2C(0, sda=Pin(SDA_PIN), scl=Pin(SCL_PIN), freq=100000)
-transmitter = NEC(Pin(IR_TX_PIN, Pin.OUT, value=0))
+direction_buttons = (
+    (button_b, cmd_backward),
+    (button_y, cmd_full_forward)
+)
+
+pulse_button = button_x
+shimmy_button = button_a
+stop_button = button_start
+buzzer_button = button_select
+
+i2c = I2C(0, sda=Pin(sda_pin), scl=Pin(scl_pin), freq=100000)
+transmitter = NEC(Pin(ir_tx_pin, Pin.OUT, value=0))
 
 
 def seesaw_read(module, register, count):
-    i2c.writeto(GAMEPAD_ADDR, bytes((module, register)))
+    i2c.writeto(gamepad_addr, bytes((module, register)))
     sleep_ms(8)
-    return i2c.readfrom(GAMEPAD_ADDR, count)
+    return i2c.readfrom(gamepad_addr, count)
 
 
 def configure_buttons():
-    # GPIO input mode, enable pull-ups, select pull-up rather than pull-down.
-    mask = BUTTON_MASK.to_bytes(4, 'big')
+    mask = button_mask.to_bytes(4, 'big')
+
     for register in (0x03, 0x0B, 0x05):
-        i2c.writeto(GAMEPAD_ADDR, bytes((0x01, register)) + mask)
+        i2c.writeto(gamepad_addr, bytes((0x01, register)) + mask)
         sleep_ms(2)
 
 
 def read_buttons():
-    # Active-low buttons. Return a mask with 1 for each pressed button.
     raw = seesaw_read(0x01, 0x04, 4)
-    return (~int.from_bytes(raw, 'big')) & BUTTON_MASK
+    return (~int.from_bytes(raw, 'big')) & button_mask
 
 
 def analog_read(channel):
     data = seesaw_read(0x09, 0x07 + channel, 2)
     value = (data[0] << 8) | data[1]
+
     if value > 1023:
         raise OSError('Invalid joystick reading')
+
     return value
 
 
 def joystick_command():
-    x = 1023 - analog_read(JOYSTICK_X) - 512
-    y = 1023 - analog_read(JOYSTICK_Y) - 512
-    if abs(x) < DEADZONE and abs(y) < DEADZONE:
-        return STOP
+    x = 1023 - analog_read(joystick_x) - 512
+    y = 1023 - analog_read(joystick_y) - 512
+
+    if abs(x) < deadzone and abs(y) < deadzone:
+        return cmd_stop
+
     if abs(y) >= abs(x):
-        return FORWARD if y > 0 else BACKWARD
-    return RIGHT if x > 0 else LEFT
+        return cmd_forward if y > 0 else cmd_backward
+
+    return cmd_right if x > 0 else cmd_left
 
 
 def get_command():
     buttons = read_buttons()
-    # Start retains the stop override and requests the melody.
-    if buttons & (1 << STOP_BUTTON):
-        return STOP | MELODY_FLAG
 
-    # Move buttons come next. Held, they resend the move packet; on release
-    # the next packet has no flag, which ends Shimmy and re-arms Pulse Ram.
-    # The buzzer flag is not combined with a move, because the robot only
-    # accepts STOP | PULSE_FLAG and STOP | SHIMMY_FLAG.
-    pulse = bool(buttons & (1 << PULSE_BUTTON))
-    shimmy = bool(buttons & (1 << SHIMMY_BUTTON))
+    if buttons & (1 << stop_button):
+        return cmd_stop | melody_flag
+
+    pulse = bool(buttons & (1 << pulse_button))
+    shimmy = bool(buttons & (1 << shimmy_button))
+
     if pulse and shimmy:
-        return STOP  # Conflicting move buttons stop, like conflicting directions.
-    if pulse:
-        return STOP | PULSE_FLAG
-    if shimmy:
-        return STOP | SHIMMY_FLAG
+        return cmd_stop
 
-    # Face buttons override the joystick. Conflicting face buttons stop.
-    directions = [cmd for pin, cmd in DIRECTION_BUTTONS
-                  if buttons & (1 << pin)]
+    if pulse:
+        return cmd_stop | pulse_flag
+
+    if shimmy:
+        return cmd_stop | shimmy_flag
+
+    directions = [
+        cmd for pin, cmd in direction_buttons
+        if buttons & (1 << pin)
+    ]
+
     if len(directions) > 1:
-        movement = STOP
+        movement = cmd_stop
+
     elif directions:
         movement = directions[0]
+
     else:
         movement = joystick_command()
 
-    if buttons & (1 << BUZZER_BUTTON):
-        movement |= BUZZER_FLAG
+    if buttons & (1 << buzzer_button):
+        movement |= buzzer_flag
+
     return movement
 
 
-# Main loop. Send full NEC packets repeatedly while an input is held.
-# On release, send three STOP packets, then remain silent.
 last_tx = None
-last_command = STOP
+last_command = cmd_stop
 stop_packets = 3
 configured = False
+
 print('Sumobot controller ready')
 
 try:
@@ -139,28 +145,35 @@ try:
             if not configured:
                 configure_buttons()
                 configured = True
+
             command = get_command()
+
         except OSError:
             configured = False
-            command = STOP
+            command = cmd_stop
 
-        if command == STOP and last_command != STOP:
+        if command == cmd_stop and last_command != cmd_stop:
             stop_packets = 3
+
         last_command = command
         now = ticks_ms()
 
-        if last_tx is None or ticks_diff(now, last_tx) >= TX_PERIOD_MS:
-            if command != STOP or stop_packets > 0:
-                transmitter.transmit(DEVICE_ADDR, command)
+        if last_tx is None or ticks_diff(now, last_tx) >= tx_period_ms:
+            if command != cmd_stop or stop_packets > 0:
+                transmitter.transmit(device_addr, command)
                 last_tx = now
-                if command == STOP:
+
+                if command == cmd_stop:
                     stop_packets -= 1
-                if DEBUG:
+
+                if debug:
                     print('TX:', hex(command))
+
         sleep_ms(5)
+
 finally:
-    # Allow an in-flight NEC frame to finish before sending STOP.
-    sleep_ms(TX_PERIOD_MS)
+    sleep_ms(tx_period_ms)
+
     for _ in range(3):
-        transmitter.transmit(DEVICE_ADDR, STOP)
-        sleep_ms(TX_PERIOD_MS)
+        transmitter.transmit(device_addr, cmd_stop)
+        sleep_ms(tx_period_ms)
